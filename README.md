@@ -31,6 +31,44 @@ The template does **not** create:
 
 ## Prerequisites
 
+### 1. Register the required Azure resource providers
+
+Resource provider registration is a subscription-level operation and must be completed **before** the deployer runs `azd up`. In a governed subscription, the application deployer might not have `Microsoft.Resources/subscriptions/providers/register/action`. Ask the subscription owner or central IT team to register:
+
+| Resource provider | Used for |
+|---|---|
+| `Microsoft.App` | Container Apps environment and Container App |
+| `Microsoft.OperationalInsights` | Log Analytics workspace created by the template |
+| `Microsoft.Insights` | Application Insights created by the template |
+| `Microsoft.ManagedIdentity` | Managed identity integration |
+| `Microsoft.Network` | VNet-integrated Container Apps environments |
+
+Central IT can register them with Azure CLI:
+
+```azurecli
+az account set --subscription <subscription-id>
+
+az provider register --namespace Microsoft.App --wait
+az provider register --namespace Microsoft.OperationalInsights --wait
+az provider register --namespace Microsoft.Insights --wait
+az provider register --namespace Microsoft.ManagedIdentity --wait
+az provider register --namespace Microsoft.Network --wait
+```
+
+Verify that every provider reports `Registered`:
+
+```azurecli
+az provider show --namespace Microsoft.App --query registrationState --output tsv
+az provider show --namespace Microsoft.OperationalInsights --query registrationState --output tsv
+az provider show --namespace Microsoft.Insights --query registrationState --output tsv
+az provider show --namespace Microsoft.ManagedIdentity --query registrationState --output tsv
+az provider show --namespace Microsoft.Network --query registrationState --output tsv
+```
+
+Do not assume that `azd` can register missing providers during deployment. If registration is blocked by policy or permissions, central IT must resolve it at the target subscription.
+
+### 2. Prepare the deployment prerequisites
+
 - Azure Developer CLI (`azd`) and Azure CLI
 - Contributor-level permission for the target resource group, plus permission to attach any supplied user-assigned identity and use any supplied subnet
 - Central-IT-provided Entra and identity configuration for the selected model
@@ -95,14 +133,56 @@ Central IT should grant the identity's roles before deployment. The deployer als
 
 ### Connect Microsoft Foundry
 
-Use the values from `azd env get-values`:
+This connection uses the Foundry project's managed identity to authenticate to the MCP server. The MCP server then uses its own Container App managed identity for downstream Azure access.
 
-1. Add a custom **Model Context Protocol** tool.
-2. Set the endpoint to `CONTAINER_APP_URL`.
-3. Select **Microsoft Entra** and **Project Managed Identity**.
-4. Set the audience to `ENTRA_APP_CLIENT_ID`.
+#### Before you connect
 
-The Foundry project identity must already have the Entra application role assigned.
+1. Retrieve the deployment outputs:
+
+   ```powershell
+   azd env get-values
+   ```
+
+2. Record these values:
+
+   | Output | Foundry setting |
+   |---|---|
+   | `CONTAINER_APP_URL` | Remote MCP server endpoint |
+   | `ENTRA_APP_CLIENT_ID` | Audience |
+
+3. Confirm that central IT assigned the server application's `Mcp.Tools.ReadWrite.All` application role to the **Foundry project managed identity**. This is an Entra app-role assignment, not Azure RBAC.
+4. Confirm that the Container App identity has the Azure RBAC roles required by the enabled MCP namespaces. This is the separate downstream authorization layer.
+
+#### Add the MCP tool
+
+1. Open [Microsoft Foundry](https://ai.azure.com/nextgen) and select the project whose managed identity was authorized by central IT.
+2. Go to **Build**, and then create or open an agent.
+3. In the agent's **Tools** section, select **+ Add**.
+4. Select the **Custom** tab.
+5. Select **Model Context Protocol (MCP)**, and then select **Create**.
+6. Enter a recognizable connection name, if prompted.
+7. Configure the connection:
+
+   | Field | Value |
+   |---|---|
+   | **Remote MCP Server endpoint** | The complete `CONTAINER_APP_URL`, including `https://` |
+   | **Authentication** | **Microsoft Entra** |
+   | **Identity** | **Project Managed Identity** |
+   | **Audience** | `ENTRA_APP_CLIENT_ID` |
+
+8. Select **Connect**.
+9. Return to the agent and confirm that the MCP tool appears in its tool list.
+
+#### Verify the connection
+
+1. Ask the agent to list or load the available MCP tools.
+2. Invoke one read-only tool against an approved test resource.
+3. Verify the result in this order if the call fails:
+   - A `401` or `403` from the MCP endpoint usually means the Foundry project identity is missing the Entra application role, or the token audience does not match `ENTRA_APP_CLIENT_ID`.
+   - A successful connection followed by an Azure authorization error usually means the Container App identity is missing downstream Azure RBAC.
+   - A connection timeout usually means Foundry cannot reach the Container App ingress because of internal networking or IP restrictions.
+
+Do not use the Container App managed identity client ID as the audience. The audience is always the client ID of the Entra server application that protects the MCP endpoint.
 
 ## Identity pass-through deployment
 
@@ -163,19 +243,74 @@ Central IT must add that federated identity credential to the server app before 
 
 ### Connect Foundry with OAuth identity pass-through
 
-Configure the Foundry MCP connection with:
+This connection signs the user into the client application and passes that identity to the MCP server. Azure MCP Server then performs an OBO token exchange, and the user's Azure RBAC controls downstream access.
+
+#### Before you connect
+
+1. Retrieve the deployment outputs:
+
+   ```powershell
+   azd -C .\on-behalf-of env get-values
+   ```
+
+2. Confirm that `POST_DEPLOYMENT_ACTION_REQUIRED` is `false`, or that central IT has completed the reported federated identity credential action.
+3. Obtain the following values from central IT:
+   - Client application ID used by the Foundry OAuth connection
+   - Client secret value for that client application
+   - Full delegated scope URI exposed by the server application
+   - Tenant ID
+4. Confirm that:
+   - The client application has permission to the server application's delegated `Mcp.Tools.ReadWrite` scope.
+   - The server application has the downstream delegated API permissions required by the enabled namespaces.
+   - Tenant admin consent has been granted where required.
+   - The users who will run the agent have the required Azure RBAC on downstream resources.
+
+#### Create the MCP connection
+
+1. Open [Microsoft Foundry](https://ai.azure.com/nextgen) and select the target project.
+2. Go to **Build**, and then create or open an agent.
+3. In the agent's **Tools** section, select **+ Add**.
+4. Select the **Custom** tab.
+5. Select **Model Context Protocol (MCP)**, and then select **Create**.
+6. Select **OAuth Identity Passthrough** as the authentication method.
+7. Configure the connection:
 
 | Field | Value |
 |---|---|
-| Endpoint | `CONTAINER_APP_URL` |
-| Authentication | OAuth Identity Passthrough |
-| Client ID | Central-IT-provided client app ID |
-| Client secret | Client credential created by central IT |
-| Token URL | `https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/token` |
-| Authorization URL | `https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/authorize` |
-| Scope | `api://<server-app-client-id>/Mcp.Tools.ReadWrite` |
+| **Remote MCP Server endpoint** | `CONTAINER_APP_URL` |
+| **Authentication** | **OAuth Identity Passthrough** |
+| **Client ID** | Central-IT-provided client application ID |
+| **Client secret** | Client secret value created for the client application |
+| **Token URL** | `https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/token` |
+| **Authorization URL** | `https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/authorize` |
+| **Scope** | The exact server scope URI, commonly `api://<server-app-client-id>/Mcp.Tools.ReadWrite` |
 
-After Foundry creates the connection, central IT must add the generated redirect URL to the client app registration.
+8. Select **Connect** or **Create**. Foundry displays a generated redirect URL.
+9. Copy the redirect URL exactly; do not replace it with the Container App URL.
+
+#### Register the Foundry redirect URL
+
+This action generally requires the central Entra application owner:
+
+1. Open the client application registration in the Azure portal.
+2. Go to **Authentication**.
+3. Under the **Web** platform, add the redirect URL generated by Foundry.
+4. Save the application registration.
+5. Return to Foundry and retry or complete the connection.
+6. Sign in when prompted using a user who is allowed to use the client application and has the required downstream Azure RBAC.
+
+The exact redirect URL is not known until Foundry creates the connection. Treat initial connection creation and redirect registration as a two-phase process.
+
+#### Verify identity pass-through
+
+1. Ask the agent to list or load the available MCP tools.
+2. Invoke one read-only tool against a resource the signed-in user can access.
+3. Test with a second user who has different Azure RBAC and confirm that the results follow that user's permissions.
+4. Verify failures in this order:
+   - A sign-in or consent error indicates a client application, redirect URI, delegated permission, or admin-consent problem.
+   - An MCP `401` or `403` indicates the inbound scope, issuer, or audience does not match the server application.
+   - An OBO exchange error indicates a missing or incorrect federated identity credential or missing downstream delegated API consent.
+   - A downstream Azure authorization error indicates the signed-in user lacks Azure RBAC on the requested resource.
 
 ## Enterprise platform configuration
 
