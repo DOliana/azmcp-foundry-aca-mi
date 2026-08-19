@@ -2,7 +2,7 @@
 
 name: azure-mcp-server
 metadata:
-  template: governed-azmcp-managed-identity@1.0.0
+  template: governed-azmcp-obo@1.0.0
 
 infra:
   provider: bicep

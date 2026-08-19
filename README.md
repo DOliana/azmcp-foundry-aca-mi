@@ -1,416 +1,247 @@
-# Governed Azure MCP Server on Azure Container Apps
+# Azure MCP Server PoC
 
-This template deploys Azure MCP Server to Azure Container Apps without creating Microsoft Entra applications, granting tenant consent, or assigning Azure roles. It is intended for governed enterprise environments where the deployer can create application resources but central IT owns identity and authorization.
+## Summary
 
-The server always requires Entra bearer tokens on incoming requests, uses HTTPS-only ingress, and enables read-only tools by default.
+This project deploys Azure MCP Server to Azure Container Apps and uses Microsoft Entra on-behalf-of (OBO) authentication. Every downstream Azure call is authorized as the signed-in user, so the user's Azure RBAC determines what the MCP tools can access.
 
-## Choose an authentication model
+The initial PoC enables only the Azure MCP `storage` namespace and keeps all tools read-only. The MCP server can therefore access only storage accounts through the enabled tools; it does not expose tools for other Azure resource types. Each user must still have the required Azure RBAC and data-plane roles on the target storage resources.
 
-| Model | Entry point | Downstream Azure identity | Best fit |
-|---|---|---|---|
-| Managed identity | `infra/main.bicep` | Container App system- or user-assigned managed identity | Shared service identity with centrally controlled Azure RBAC |
-| Identity pass-through (OBO) | `infra/on-behalf-of/main.bicep` | Signed-in user | Per-user authorization and audit trail |
+The deployment creates a public HTTPS Container App, a Container Apps environment, a system-assigned managed identity, and basic Application Insights and Log Analytics monitoring. The system-assigned identity is used only to authenticate the MCP server during token exchange. Do not grant it downstream Azure roles.
 
-The two models are intentionally separate deployments. Switching models changes the Entra configuration and security boundary and should be reviewed as a new deployment.
+The deployment does not register resource providers, create or modify Entra applications, grant consent, create federated credentials, or assign Azure RBAC. Central IT must perform those operations. Deployment is intentionally two-phase: `azd up` creates the system-assigned identity, then central IT adds that identity as a federated credential on the MCP server application.
 
-## What the template creates
+For protocol and customer-architecture detail, see [Authentication](../docs_Authentication.md) and [Authentication architecture](../docs_Authentication_Architecture.md).
 
-- Azure Container App running Azure MCP Server
-- Container Apps environment, unless an existing environment resource ID is supplied
-- Log Analytics workspace and Application Insights, unless existing monitoring is supplied or telemetry is disabled
-- System-assigned identity when selected
+## Optional parameters
 
-The template does **not** create:
+The defaults are suitable for the public-networking PoC. Set an azd value with `azd env set <NAME> <VALUE>` before `azd up`.
 
-- Entra app registrations or service principals
-- Entra scopes, app roles, federated identity credentials, client secrets, or redirect URIs
-- Admin consent
-- Azure RBAC or Entra app-role assignments
-- User-assigned managed identities
-- VNets, subnets, private DNS, custom domains, or certificates
+| azd value | Default | Change when |
+| --- | --- | --- |
+| `CONTAINER_APP_NAME` | `azure-mcp-server` | A different resource name is required. |
+| `CONTAINER_APPS_ENVIRONMENT_NAME` | `azure-mcp-server-env` | A different new environment name is required. |
+| `CONTAINER_APPS_ENVIRONMENT_RESOURCE_ID` | Empty | Reusing an existing Container Apps environment. |
+| `CONTAINER_APPS_INFRASTRUCTURE_SUBNET_RESOURCE_ID` | Empty | Creating a VNet-integrated environment. |
+| `INTERNAL_CONTAINER_APPS_ENVIRONMENT` | `false` | The new environment must have internal ingress. A subnet is also required. |
+| `ZONE_REDUNDANT` | `false` | The selected region and subnet support zone redundancy. |
+| `EXTERNAL_INGRESS` | `true` | The Container App must not expose public ingress. |
+| `APPLICATION_INSIGHTS_CONNECTION_STRING` | Empty | Reusing Application Insights, or set `DISABLED` to omit application telemetry. |
+| `LOG_ANALYTICS_WORKSPACE_RESOURCE_ID` | Empty | Reusing an existing Log Analytics workspace when creating Application Insights. |
+| `APPLICATION_INSIGHTS_NAME` | `azure-mcp-server-insights` | A different new component name is required. |
+| `LOG_ANALYTICS_WORKSPACE_NAME` | `azure-mcp-server-logs` | A different new workspace name is required. |
+| `LOG_ANALYTICS_RETENTION_IN_DAYS` | `30` | A longer retention period is required. |
+| `READ_ONLY` | `true` | Approved write-capable MCP tools are required. |
+| `ALL_NAMESPACES` | `false` | Every Azure MCP namespace has been explicitly approved. |
+| `CONTAINER_IMAGE` | `mcr.microsoft.com/azure-sdk/azure-mcp:latest` | Using an approved version or digest. Pin this for production. |
+| `CPU_CORES` / `MEMORY_SIZE` | `0.25` / `0.5Gi` | The workload needs different container resources. |
+| `MIN_REPLICAS` / `MAX_REPLICAS` | `1` / `3` | The workload needs different scale limits. |
+| `AZURE_MCP_COLLECT_TELEMETRY` | `false` | Azure MCP product telemetry is approved. |
+| `AZURE_LOG_LEVEL` | `Information` | More or less runtime detail is needed. |
+| `TOKEN_EXCHANGE_AUDIENCE_OVERRIDE` | Cloud default | Central IT requires a nonstandard token-exchange audience. |
 
-## Prerequisites
+Complex array and object parameters such as `namespaces`, `ipSecurityRestrictions`, and `tags` are available in [infra/main.bicep](infra/main.bicep) and should be supplied through a reviewed Bicep parameter file.
 
-### 1. Register the required Azure resource providers
+## Deployment steps
 
-Resource provider registration is a subscription-level operation and must be completed **before** the deployer runs `azd up`. In a governed subscription, the application deployer might not have `Microsoft.Resources/subscriptions/providers/register/action`. Ask the subscription owner or central IT team to register:
+1. **Central IT: register the required resource providers.**
 
-| Resource provider | Used for |
-|---|---|
-| `Microsoft.App` | Container Apps environment and Container App |
-| `Microsoft.OperationalInsights` | Log Analytics workspace created by the template |
-| `Microsoft.Insights` | Application Insights created by the template |
-| `Microsoft.ManagedIdentity` | Managed identity integration |
-| `Microsoft.Network` | VNet-integrated Container Apps environments |
+   For the default PoC:
 
-Central IT can register them with Azure CLI:
+   ```azurecli
+   az provider register --namespace Microsoft.App --wait
+   az provider register --namespace Microsoft.OperationalInsights --wait
+   az provider register --namespace Microsoft.Insights --wait
+   ```
 
-```azurecli
-az account set --subscription <subscription-id>
+   Register `Microsoft.Network` only when VNet integration is selected.
 
-az provider register --namespace Microsoft.App --wait
-az provider register --namespace Microsoft.OperationalInsights --wait
-az provider register --namespace Microsoft.Insights --wait
-az provider register --namespace Microsoft.ManagedIdentity --wait
-az provider register --namespace Microsoft.Network --wait
-```
+   **Why:** provider registration is a subscription-level operation. The deployer does not have `Microsoft.Resources/subscriptions/providers/register/action`, so `azd up` currently stops with `MissingSubscriptionRegistration` until the subscription owner completes this step.
 
-Verify that every provider reports `Registered`:
+2. **Central IT: prepare the OBO application registrations.**
 
-```azurecli
-az provider show --namespace Microsoft.App --query registrationState --output tsv
-az provider show --namespace Microsoft.OperationalInsights --query registrationState --output tsv
-az provider show --namespace Microsoft.Insights --query registrationState --output tsv
-az provider show --namespace Microsoft.ManagedIdentity --query registrationState --output tsv
-az provider show --namespace Microsoft.Network --query registrationState --output tsv
-```
+   In **Microsoft Entra admin center > Identity > Applications > App registrations**, configure two application registrations. These are separate from the Container App's managed identity.
 
-Do not assume that `azd` can register missing providers during deployment. If registration is blocked by policy or permissions, central IT must resolve it at the target subscription.
+   **MCP server application registration**
 
-### 2. Prepare the deployment prerequisites
+   1. Under **Authentication**, set **Supported account types** to **Accounts in this organizational directory only**. In the app manifest, confirm `api.requestedAccessTokenVersion` is `2`.
+   2. Under **Expose an API**, set the **Application ID URI** to `api://<server-client-id>`, where `<server-client-id>` is this registration's **Application (client) ID**.
+   3. On the same page, add a delegated scope with:
+      - Scope name: `Mcp.Tools.ReadWrite`
+      - Who can consent: `Admins only`
+      - Admin consent display name: `Azure MCP Tools ReadWrite`
+      - Admin consent description: `Permission to invoke Azure MCP tools on behalf of the signed-in user`
+      - State: `Enabled`
+      - Full scope: `api://<server-client-id>/Mcp.Tools.ReadWrite`
+   4. Under **API permissions > Add a permission > APIs my organization uses**, add the delegated downstream permissions used by the enabled MCP tools. For the default storage PoC, these commonly include (**needs to be adapted for desired uses**):
+      - **Azure Service Management** > **Delegated permissions** > `user_impersonation`
+      - **Azure Storage** > **Delegated permissions** > `user_impersonation`
+   5. Under **API permissions**, select **Grant admin consent for your organization** after the permission list has been reviewed.
 
-- Azure Developer CLI (`azd`) and Azure CLI
-- Contributor-level permission for the target resource group, plus permission to attach any supplied user-assigned identity and use any supplied subnet
-- Central-IT-provided Entra and identity configuration for the selected model
-- The Azure MCP namespaces to enable and the corresponding permission design
+   Do not create a client secret for this application. Step 6 adds the Container App system-assigned identity as its federated credential after deployment.
 
-## Common central-IT inputs
+   **Gateway or interactive client application registration**
 
-| Value | Required when | Description |
-|---|---|---|
-| Tenant ID | Always | Tenant that issues and validates tokens |
-| Entra server application client ID | Always | Audience used by Azure MCP Server inbound authentication |
-| User-assigned identity resource ID, client ID, and principal ID | `managedIdentityType=UserAssigned` | Existing identity attached to the Container App |
-| Container Apps environment resource ID | Reusing platform environment | Existing environment in the same Azure region |
-| Infrastructure subnet resource ID | Creating a VNet-integrated environment | Delegated subnet supplied by the network team |
-| Log Analytics workspace resource ID | Reusing monitoring | Workspace used by newly created Application Insights |
-| Application Insights connection string | Reusing Application Insights | Existing telemetry destination |
-| Ingress policy and allowed CIDRs | Restricted public ingress | Values for `externalIngress` and `ipSecurityRestrictions` |
-| Required tags and approved image reference | When mandated by policy | Supplied through `tags` and `containerImage` |
+   > **First PoC:** The caller is a Foundry agent connected directly to the MCP server; there is no separate gateway in this path. Here, the "client application registration" means a dedicated Entra OAuth client app supplied when configuring **Custom OAuth Identity Passthrough** for the MCP tool in Foundry. It is not the Foundry project or agent managed identity, because managed-identity authentication does not preserve the signed-in user's identity for OBO.
 
-## Managed identity deployment
+   1. Open the existing registration used by the approved gateway/client. Under **API permissions > Add a permission > My APIs**, select the MCP server application.
+   2. Select **Delegated permissions**, choose `Mcp.Tools.ReadWrite`, and add the permission. Do not select an application permission.
+   3. Under **API permissions**, grant tenant admin consent.
+   4. Back on the MCP server registration, optionally use **Expose an API > Authorized client applications** to preauthorize this gateway/client **Application (client) ID** for `Mcp.Tools.ReadWrite`. This suppresses user consent prompts but does not replace tenant admin consent or token validation.
+   5. Configure the gateway/client's redirect URI, sign-in flow, and credential on its own registration according to the gateway design. Those credentials belong to the gateway and are not supplied to this deployment.
 
-In this model, every Azure MCP tool call uses the Container App's managed identity. All clients share that identity's downstream permissions.
+   **Handoff to the deployer**
 
-### Central-IT prerequisites
+   Provide only the MCP server application's **Application (client) ID** as `ENTRA_SERVER_CLIENT_ID`. Do not provide its **Object ID**, the gateway client ID, or any secret.
 
-1. Create an Entra server application that represents the MCP API.
-2. Configure an application role such as `Mcp.Tools.ReadWrite.All`.
-3. Create its service principal.
-4. Assign the application role to each authorized application identity, such as the Microsoft Foundry project managed identity.
-5. If using a user-assigned managed identity, grant it the Azure roles required by every enabled MCP namespace and operation.
+   **Why:** the deployment protects the MCP endpoint with an existing Entra application but cannot create app registrations or grant tenant consent. The server client ID is required before ARM can validate the deployment.
 
-For the default read-only `storage` namespace, typical roles are:
+3. **Deployer: verify provider registration.**
 
-- **Reader** for storage account control-plane metadata
-- **Storage Blob Data Reader** for blob data
+   ```powershell
+   'Microsoft.App', 'Microsoft.OperationalInsights', 'Microsoft.Insights' |
+     ForEach-Object { az provider show --namespace $_ --query "{provider:namespace,state:registrationState}" --output table }
+   ```
 
-These roles are only examples. Enabling additional namespaces or disabling read-only mode changes the required roles. Use the [Azure MCP command reference](https://github.com/microsoft/mcp/blob/main/servers/Azure.Mcp.Server/docs/azmcp-commands.md) to build a least-privilege role matrix.
+   Continue only when every provider used by the selected options reports `Registered`.
 
-### Deploy with a system-assigned identity
+   **Why:** this distinguishes a subscription prerequisite failure from a Bicep or application failure before another deployment attempt.
 
-```powershell
-azd env set ENTRA_SERVER_CLIENT_ID <server-app-client-id>
-azd env set MANAGED_IDENTITY_TYPE SystemAssigned
-azd up
-azd env get-values
-```
+4. **Deployer: configure the azd environment and deploy.**
 
-The deployment succeeds before downstream roles are assigned. `POST_DEPLOYMENT_ACTION_REQUIRED` is `true`, and `CONTAINER_APP_PRINCIPAL_ID` identifies the principal central IT must authorize. MCP requests can authenticate to the server, but downstream tools fail until the required Azure RBAC assignments exist.
+   From this directory:
 
-### Deploy with a user-assigned identity
+   ```powershell
+   azd auth login
+   azd env set ENTRA_SERVER_CLIENT_ID <server-application-client-id>
+   azd up
+   ```
 
-```powershell
-azd env set ENTRA_SERVER_CLIENT_ID <server-app-client-id>
-azd env set MANAGED_IDENTITY_TYPE UserAssigned
-azd env set USER_ASSIGNED_MANAGED_IDENTITY_RESOURCE_ID <identity-resource-id>
-azd env set USER_ASSIGNED_MANAGED_IDENTITY_CLIENT_ID <identity-client-id>
-azd env set USER_ASSIGNED_MANAGED_IDENTITY_PRINCIPAL_ID <identity-principal-id>
-azd up
-```
+   Apply any values from the optional-parameters table before `azd up`.
 
-Central IT should grant the identity's roles before deployment. The deployer also needs permission to assign the identity to the Container App.
+   **Why:** `azd` supplies the target subscription, location, and centrally created server application ID to Bicep. It creates the Azure resources and the Container App's system-assigned identity, but it does not modify Entra.
 
-### Connect Microsoft Foundry
-
-This connection uses the Foundry project's managed identity to authenticate to the MCP server. The MCP server then uses its own Container App managed identity for downstream Azure access.
-
-#### Before you connect
-
-1. Retrieve the deployment outputs:
+5. **Deployer: return the federation values to central IT.**
 
    ```powershell
    azd env get-values
    ```
 
-2. Record these values:
+   Send these non-secret outputs through the approved handoff channel:
 
-   | Output | Foundry setting |
-   |---|---|
-   | `CONTAINER_APP_URL` | Remote MCP server endpoint |
-   | `ENTRA_APP_CLIENT_ID` | Audience |
+   - `FEDERATED_CREDENTIAL_ISSUER`
+   - `FEDERATED_CREDENTIAL_SUBJECT`
+   - `FEDERATED_CREDENTIAL_AUDIENCE`
+   - `ENTRA_APP_SERVER_CLIENT_ID`
 
-3. Confirm that central IT assigned the server application's `Mcp.Tools.ReadWrite.All` application role to the **Foundry project managed identity**. This is an Entra app-role assignment, not Azure RBAC.
-4. Confirm that the Container App identity has the Azure RBAC roles required by the enabled MCP namespaces. This is the separate downstream authorization layer.
+   **Why:** a system-assigned identity does not exist until the Container App is deployed. Its principal ID is therefore available only after `azd up`.
 
-#### Add the MCP tool
+6. **Central IT: add the system-assigned federated credential.**
 
-1. Open [Microsoft Foundry](https://ai.azure.com/nextgen) and select the project whose managed identity was authorized by central IT.
-2. Go to **Build**, and then create or open an agent.
-3. In the agent's **Tools** section, select **+ Add**.
-4. Select the **Custom** tab.
-5. Select **Model Context Protocol (MCP)**, and then select **Create**.
-6. Enter a recognizable connection name, if prompted.
-7. Configure the connection:
+   Create a federated identity credential on the MCP server application using the exact issuer, subject, and audience emitted by the deployment. The subject is the Container App system-assigned identity's principal ID.
 
-   | Field | Value |
-   |---|---|
-   | **Remote MCP Server endpoint** | The complete `CONTAINER_APP_URL`, including `https://` |
-   | **Authentication** | **Microsoft Entra** |
-   | **Identity** | **Project Managed Identity** |
-   | **Audience** | `ENTRA_APP_CLIENT_ID` |
+   Example credential document for Azure CLI or Microsoft Graph:
 
-8. Select **Connect**.
-9. Return to the agent and confirm that the MCP tool appears in its tool list.
-
-#### Verify the connection
-
-1. Ask the agent to list or load the available MCP tools.
-2. Invoke one read-only tool against an approved test resource.
-3. Verify the result in this order if the call fails:
-   - A `401` or `403` from the MCP endpoint usually means the Foundry project identity is missing the Entra application role, or the token audience does not match `ENTRA_APP_CLIENT_ID`.
-   - A successful connection followed by an Azure authorization error usually means the Container App identity is missing downstream Azure RBAC.
-   - A connection timeout usually means Foundry cannot reach the Container App ingress because of internal networking or IP restrictions.
-
-Do not use the Container App managed identity client ID as the audience. The audience is always the client ID of the Entra server application that protects the MCP endpoint.
-
-## Identity pass-through deployment
-
-The OBO deployment uses `UseOnBehalfOf`. The server exchanges the inbound user token for downstream Azure tokens, so each user's Azure RBAC determines which resources and operations are available.
-
-The hosting managed identity is only the confidential credential for token exchange. Do not grant it downstream resource roles unless it has a separate operational need.
-
-### Central-IT prerequisites
-
-1. Create a server app registration that exposes the delegated `Mcp.Tools.ReadWrite` scope.
-2. Add delegated downstream API permissions required by enabled namespaces. The default storage scenario commonly needs:
-   - Azure Service Management `user_impersonation`
-   - Azure Storage `user_impersonation`
-3. Grant tenant admin consent for those delegated permissions.
-4. Create a client app registration for Foundry, Copilot Studio, or another OAuth client.
-5. Add the server's `Mcp.Tools.ReadWrite` delegated permission to the client, pre-authorize it where policy permits, and grant admin consent.
-6. Create the client credential and register the client redirect URI required by the consuming platform.
-7. Configure a federated identity credential on the server app for the Container App managed identity.
-
-### Deploy with a user-assigned identity
-
-This is the recommended OBO sequence because central IT can configure the federated identity credential before deployment.
-
-The credential values are:
-
-| Federated credential field | Value |
-|---|---|
-| Issuer | `<cloud-login-endpoint>/<tenant-id>/v2.0` |
-| Subject | User-assigned identity principal/object ID |
-| Audience | `api://AzureADTokenExchange`, `api://AzureADTokenExchangeUSGov`, or `api://AzureADTokenExchangeChina` |
-
-```powershell
-azd -C .\on-behalf-of env set ENTRA_SERVER_CLIENT_ID <server-app-client-id>
-azd -C .\on-behalf-of env set MANAGED_IDENTITY_TYPE UserAssigned
-azd -C .\on-behalf-of env set USER_ASSIGNED_MANAGED_IDENTITY_RESOURCE_ID <identity-resource-id>
-azd -C .\on-behalf-of env set USER_ASSIGNED_MANAGED_IDENTITY_CLIENT_ID <identity-client-id>
-azd -C .\on-behalf-of env set USER_ASSIGNED_MANAGED_IDENTITY_PRINCIPAL_ID <identity-principal-id>
-azd -C .\on-behalf-of up
-```
-
-### Deploy with a system-assigned identity
-
-```powershell
-azd -C .\on-behalf-of env set ENTRA_SERVER_CLIENT_ID <server-app-client-id>
-azd -C .\on-behalf-of env set MANAGED_IDENTITY_TYPE SystemAssigned
-azd -C .\on-behalf-of up
-azd -C .\on-behalf-of env get-values
-```
-
-A system-assigned identity does not exist until the Container App is created. The deployment therefore outputs:
-
-- `FEDERATED_CREDENTIAL_ISSUER`
-- `FEDERATED_CREDENTIAL_SUBJECT`
-- `FEDERATED_CREDENTIAL_AUDIENCE`
-- `POST_DEPLOYMENT_ACTION_REQUIRED=true`
-
-Central IT must add that federated identity credential to the server app before OBO token exchange works.
-
-### Connect Foundry with OAuth identity pass-through
-
-This connection signs the user into the client application and passes that identity to the MCP server. Azure MCP Server then performs an OBO token exchange, and the user's Azure RBAC controls downstream access.
-
-#### Before you connect
-
-1. Retrieve the deployment outputs:
-
-   ```powershell
-   azd -C .\on-behalf-of env get-values
+   ```json
+   {
+     "name": "azure-mcp-container-app",
+     "issuer": "<FEDERATED_CREDENTIAL_ISSUER>",
+     "subject": "<FEDERATED_CREDENTIAL_SUBJECT>",
+     "audiences": ["<FEDERATED_CREDENTIAL_AUDIENCE>"]
+   }
    ```
 
-2. Confirm that `POST_DEPLOYMENT_ACTION_REQUIRED` is `false`, or that central IT has completed the reported federated identity credential action.
-3. Obtain the following values from central IT:
-   - Client application ID used by the Foundry OAuth connection
-   - Client secret value for that client application
-   - Full delegated scope URI exposed by the server application
-   - Tenant ID
-4. Confirm that:
-   - The client application has permission to the server application's delegated `Mcp.Tools.ReadWrite` scope.
-   - The server application has the downstream delegated API permissions required by the enabled namespaces.
-   - Tenant admin consent has been granted where required.
-   - The users who will run the agent have the required Azure RBAC on downstream resources.
+   ```azurecli
+   az ad app federated-credential create \
+     --id <server-application-object-id> \
+     --parameters credential.json
+   ```
 
-#### Create the MCP connection
+   **Why:** Microsoft.Identity.Web omits `ManagedIdentityClientId` and selects the system-assigned identity for the confidential client assertion. The Entra portal's managed-identity picker exposes only user-assigned identities, so use Azure CLI or Microsoft Graph for this system-assigned credential.
 
-1. Open [Microsoft Foundry](https://ai.azure.com/nextgen) and select the target project.
-2. Go to **Build**, and then create or open an agent.
-3. In the agent's **Tools** section, select **+ Add**.
-4. Select the **Custom** tab.
-5. Select **Model Context Protocol (MCP)**, and then select **Create**.
-6. Select **OAuth Identity Passthrough** as the authentication method.
-7. Configure the connection:
+7. **Gateway team: configure the delegated MCP connection.**
 
-| Field | Value |
-|---|---|
-| **Remote MCP Server endpoint** | `CONTAINER_APP_URL` |
-| **Authentication** | **OAuth Identity Passthrough** |
-| **Client ID** | Central-IT-provided client application ID |
-| **Client secret** | Client secret value created for the client application |
-| **Token URL** | `https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/token` |
-| **Authorization URL** | `https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/authorize` |
-| **Scope** | The exact server scope URI, commonly `api://<server-app-client-id>/Mcp.Tools.ReadWrite` |
+   The gateway must send an Entra access token with:
 
-8. Select **Connect** or **Create**. Foundry displays a generated redirect URL.
-9. Copy the redirect URL exactly; do not replace it with the Container App URL.
+   - Audience `api://<server-client-id>`.
+   - Scope `Mcp.Tools.ReadWrite`.
+   - The signed-in user's delegated identity.
 
-#### Register the Foundry redirect URL
+   Do not forward a PingFederate token, Cognito token, ID token, session token, or application-only token to Azure MCP.
 
-This action generally requires the central Entra application owner:
+   **Why:** Entra OBO accepts an access token intended for the MCP middle tier. The enterprise gateway-to-Entra identity bridge remains an end-to-end PoC dependency even after infrastructure deployment succeeds.
 
-1. Open the client application registration in the Azure portal.
-2. Go to **Authentication**.
-3. Under the **Web** platform, add the redirect URL generated by Foundry.
-4. Save the application registration.
-5. Return to Foundry and retry or complete the connection.
-6. Sign in when prompted using a user who is allowed to use the client application and has the required downstream Azure RBAC.
+8. **Test team: verify identity pass-through.**
 
-The exact redirect URL is not known until Foundry creates the connection. Treat initial connection creation and redirect registration as a two-phase process.
+   Invoke a read-only storage tool as an authorized user, then repeat as a user with different Azure RBAC. Confirm that results and downstream `403` responses follow each user's permissions. Confirm that the Container App system-assigned identity has no downstream resource roles.
 
-#### Verify identity pass-through
+   **Why:** this proves that OBO preserves the user identity and that the server does not silently fall back to its hosting identity.
 
-1. Ask the agent to list or load the available MCP tools.
-2. Invoke one read-only tool against a resource the signed-in user can access.
-3. Test with a second user who has different Azure RBAC and confirm that the results follow that user's permissions.
-4. Verify failures in this order:
-   - A sign-in or consent error indicates a client application, redirect URI, delegated permission, or admin-consent problem.
-   - An MCP `401` or `403` indicates the inbound scope, issuer, or audience does not match the server application.
-   - An OBO exchange error indicates a missing or incorrect federated identity credential or missing downstream delegated API consent.
-   - A downstream Azure authorization error indicates the signed-in user lacks Azure RBAC on the requested resource.
+## Configure the MCP tool in a Foundry agent
 
-## Enterprise platform configuration
+This PoC uses **OAuth Identity Passthrough** so the Foundry agent calls the MCP server as the signed-in user. Do not select managed-identity authentication for this connection.
 
-Both entry points expose the same platform controls.
+1. Collect the deployment values:
 
-### Reuse a Container Apps environment
+   ```powershell
+   azd env get-values
+   ```
 
-Set `existingContainerAppsEnvironmentResourceId`. The Container App location must match the existing environment. New-environment networking parameters are ignored.
+   You need `CONTAINER_APP_URL`, `AZURE_TENANT_ID`, and `ENTRA_APP_SERVER_CLIENT_ID`. Also obtain the dedicated Foundry OAuth client application's **Application (client) ID** and client secret from Central IT.
 
-### Create a VNet-integrated environment
+2. In the [Microsoft Foundry portal](https://ai.azure.com/nextgen), open the project, select **Build**, and create or open an agent.
+3. In the agent's **Tools** section, select **+ Add > Custom > Model Context Protocol (MCP) > Create**.
+4. Configure the connection:
 
-Set:
+   | Field | Value |
+   | --- | --- |
+   | **Name** | A unique name such as `enterprise-azure-mcp` |
+   | **Remote MCP Server endpoint** | `CONTAINER_APP_URL` |
+   | **Authentication** | `OAuth Identity Passthrough` |
+   | **Client ID** | Foundry OAuth client application's **Application (client) ID** |
+   | **Client secret** | Secret value from the Foundry OAuth client application |
+   | **Auth URL** | `https://login.microsoftonline.com/<AZURE_TENANT_ID>/oauth2/v2.0/authorize` |
+   | **Token URL** | `https://login.microsoftonline.com/<AZURE_TENANT_ID>/oauth2/v2.0/token` |
+   | **Refresh URL** | `https://login.microsoftonline.com/<AZURE_TENANT_ID>/oauth2/v2.0/token` |
+   | **Scopes** | `<ENTRA_APP_SERVER_CLIENT_ID>/Mcp.Tools.ReadWrite offline_access` |
 
-- `infrastructureSubnetResourceId`
-- `internalContainerAppsEnvironment=true` for an internal environment
-- `zoneRedundant=true` when the subnet and region support it
+   Enter multiple scopes separated by one space, not a comma. Use the exact scope advertised by `CONTAINER_APP_URL/.well-known/oauth-protected-resource`; for this deployment it does not include the `api://` prefix.
 
-The subnet must already exist and meet Azure Container Apps delegation and sizing requirements.
+5. Select **Connect**, then copy the redirect URL generated by Foundry.
+6. In **Microsoft Entra admin center > App registrations**, open the Foundry OAuth client application. Under **Authentication > Add a platform > Web**, add the exact Foundry redirect URL and save it.
+7. Return to the agent and invoke an MCP tool. On first use, open the consent link, sign in as the test user, complete consent, and retry the prompt.
+8. Confirm that the tool result follows that user's Azure RBAC. A user without the required Azure role should receive the corresponding authorization failure.
 
-### Restrict ingress
+For current portal guidance, see [Set up authentication for MCP tools](https://learn.microsoft.com/azure/foundry/agents/how-to/mcp-authentication#oauth-identity-passthrough) and [Deploy Azure MCP Server with OBO authentication](https://learn.microsoft.com/azure/developer/azure-mcp-server/how-to/deploy-remote-mcp-server-on-behalf-of#connect-to-the-server).
 
-- `externalIngress=false` creates internal Container App ingress.
-- `ipSecurityRestrictions` accepts Container Apps ingress restriction objects containing `name`, `ipAddressRange`, `action`, and optional `description`.
-- Plain HTTP is always disabled.
+## Add another Azure resource type
 
-Example Bicep parameter value:
+Azure MCP groups tools by **namespace**. Enabling another resource type requires both the namespace in the Container App configuration and the corresponding delegated permissions on the MCP server application registration.
 
-```bicep
-ipSecurityRestrictions: [
-  {
-    name: 'corporate-egress'
-    ipAddressRange: '203.0.113.0/24'
-    action: 'Allow'
-    description: 'Corporate outbound range'
-  }
-]
-```
+1. Identify the Azure MCP namespace for the required resource type and review its tools. Keep only explicitly approved namespaces; do not set `ALL_NAMESPACES=true` for this PoC.
+2. Check the namespace in the [Azure MCP OBO API permission matrix](https://github.com/microsoft/mcp/blob/main/servers/Azure.Mcp.Server/azd-templates/api-permissions.md):
+   - Record the Azure Resource Manager delegated permission and every additional data-plane delegated permission required by the tools being enabled.
+   - Do not enable a namespace listed under **APIs without exposed API permissions**. Those APIs cannot participate in this self-hosted delegated OBO flow.
+3. Central IT adds the required **Delegated permissions** to the MCP server application registration under **API permissions > Add a permission**, reviews them, and grants tenant admin consent. Do not add application permissions.
+4. Ensure each test user has the least-privilege Azure management-plane and data-plane RBAC roles required on the target resources. Do not assign these roles to the Container App system-assigned identity.
+5. Register any additional Azure resource provider required by the namespace in the target subscription. This remains a subscription-owner task.
+6. Add the namespace to the `namespaces` allowlist in [infra/main.bicep](infra/main.bicep). Preserve `storage` if both resource types must remain available. For example:
 
-### Monitoring
+   ```bicep
+   param namespaces array = [
+     'storage'
+     '<approved-namespace>'
+   ]
+   ```
 
-| Configuration | Result |
-|---|---|
-| Empty `appInsightsConnectionString` | Create Application Insights and either create or reuse Log Analytics |
-| Existing connection string | Send application telemetry to the existing component |
-| `DISABLED` | Do not configure Application Insights |
+   Leave `allNamespaces` as `false`. Leave `readOnly` as `true` unless write operations have been separately approved.
 
-`azureMcpCollectTelemetry` is a separate Azure MCP product telemetry opt-in and defaults to `false`.
+7. Review the Bicep change and redeploy:
 
-### Names, tags, image, and sizing
+   ```powershell
+   azd up
+   ```
 
-Use the Bicep parameters to set:
+8. In Foundry, refresh or reconnect the MCP tool so the agent discovers the updated tool list.
+9. Test an enabled tool as an authorized user and as a user without the required role. Confirm the first call succeeds, the second is denied, and no unapproved namespace appears in the discovered tools.
 
-- `containerAppName`, `containerAppsEnvironmentName`, `applicationInsightsName`, and `logAnalyticsWorkspaceName`
-- `tags`
-- `containerImage`
-- `cpuCores`, `memorySize`, `minReplicas`, and `maxReplicas`
-- `namespaces`, `allNamespaces`, and `readOnly`
-
-For complex arrays and objects, deploy the Bicep entry point directly with a reviewed parameter file:
-
-```powershell
-az deployment group create `
-  --resource-group <resource-group> `
-  --template-file .\infra\main.bicep `
-  --parameters .\path\to\managed-identity.parameters.json
-```
-
-Use `.\infra\on-behalf-of\main.bicep` for OBO.
-
-## Readiness checks
-
-After deployment:
-
-1. Run `azd env get-values`, or the OBO equivalent with `-C .\on-behalf-of`.
-2. Confirm `POST_DEPLOYMENT_ACTION_REQUIRED`.
-3. Complete any reported RBAC or federated credential action.
-4. Confirm the authorized client can obtain a token for the server application's audience/scope.
-5. Connect the client and list MCP tools.
-6. Invoke one read-only tool against an approved test resource.
-7. Verify unauthorized users, applications, resources, and operations are rejected.
-
-## Troubleshooting
-
-- **401/403 from the MCP endpoint:** Check token issuer, audience, app role, or delegated scope.
-- **Managed identity tool calls fail:** Check `CONTAINER_APP_PRINCIPAL_ID` and downstream Azure RBAC.
-- **OBO token exchange fails:** Check the federated credential issuer, subject, audience, downstream delegated permissions, and admin consent.
-- **User can connect but cannot access a resource in OBO mode:** Grant the user the required Azure RBAC role; do not grant the hosting identity.
-- **Container App cannot attach a user-assigned identity or subnet:** The deployer lacks the required `assign/action` or network join permission.
-- **Existing Container Apps environment deployment fails:** Verify region compatibility and the supplied resource ID.
-
-## Clean up
-
-```powershell
-azd down
-```
-
-For OBO:
-
-```powershell
-azd -C .\on-behalf-of down
-```
-
-Cleanup removes resources created by the selected deployment. It does not remove centrally provisioned identities, Entra applications, permissions, role assignments, networks, or reused monitoring resources.
+Adding a namespace does not require a new MCP scope, client application, or federated credential. The existing `Mcp.Tools.ReadWrite` scope and OBO trust remain in place; only the server's downstream delegated permissions, namespace allowlist, provider registration, and user RBAC change.

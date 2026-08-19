@@ -4,7 +4,9 @@ param location string = resourceGroup().location
 @description('Azure tenant ID')
 param tenantId string = tenant().tenantId
 
-@description('Client ID of the centrally provisioned Entra server application')
+@description('Client ID (application ID GUID) of the centrally provisioned Entra server application. Deployment stops when it is empty.')
+@minLength(36)
+@maxLength(36)
 param entraServerClientId string
 
 @description('Azure Container App name')
@@ -31,21 +33,8 @@ param externalIngress bool = true
 @description('Ingress IP security restrictions')
 param ipSecurityRestrictions array = []
 
-@description('SystemAssigned or UserAssigned')
-@allowed([
-  'SystemAssigned'
-  'UserAssigned'
-])
-param managedIdentityType string = 'SystemAssigned'
-
-@description('Resource ID of a centrally supplied user-assigned managed identity')
-param userAssignedManagedIdentityResourceId string = ''
-
-@description('Client ID of a centrally supplied user-assigned managed identity')
-param userAssignedManagedIdentityClientId string = ''
-
-@description('Principal ID of a centrally supplied user-assigned managed identity')
-param userAssignedManagedIdentityPrincipalId string = ''
+@description('Managed identity token exchange audience. Leave empty to derive it from the target Azure cloud.')
+param tokenExchangeAudienceOverride string = ''
 
 @description('Azure MCP namespaces to enable when allNamespaces is false')
 param namespaces array = [
@@ -108,7 +97,15 @@ param azureLogLevel string = 'Information'
 @description('Tags applied to created resources')
 param tags object = {}
 
-var usesSystemAssignedIdentity = managedIdentityType == 'SystemAssigned'
+var tokenExchangeAudience = !empty(tokenExchangeAudienceOverride)
+  ? tokenExchangeAudienceOverride
+  : environment().name == 'AzureUSGovernment'
+    ? 'api://AzureADTokenExchangeUSGov'
+    : environment().name == 'AzureChinaCloud'
+      ? 'api://AzureADTokenExchangeChina'
+      : 'api://AzureADTokenExchange'
+var tokenExchangeScope = '${tokenExchangeAudience}/.default'
+var federatedCredentialIssuer = '${environment().authentication.loginEndpoint}${tenantId}/v2.0'
 
 module monitoring 'modules/application-insights.bicep' = {
   name: 'monitoring-deployment'
@@ -124,7 +121,7 @@ module monitoring 'modules/application-insights.bicep' = {
 }
 
 module acaInfrastructure 'modules/aca-infrastructure.bicep' = {
-  name: 'managed-identity-aca-deployment'
+  name: 'obo-aca-deployment'
   params: {
     location: location
     containerAppName: containerAppName
@@ -135,14 +132,10 @@ module acaInfrastructure 'modules/aca-infrastructure.bicep' = {
     zoneRedundant: zoneRedundant
     externalIngress: externalIngress
     ipSecurityRestrictions: ipSecurityRestrictions
-    managedIdentityType: managedIdentityType
-    userAssignedManagedIdentityResourceId: userAssignedManagedIdentityResourceId
-    userAssignedManagedIdentityClientId: userAssignedManagedIdentityClientId
-    userAssignedManagedIdentityPrincipalId: userAssignedManagedIdentityPrincipalId
-    outgoingAuthStrategy: 'UseHostingEnvironmentIdentity'
     azureAdTenantId: tenantId
     azureAdClientId: entraServerClientId
     azureAdInstance: environment().authentication.loginEndpoint
+    tokenExchangeScope: tokenExchangeScope
     namespaces: namespaces
     allNamespaces: allNamespaces
     readOnly: readOnly
@@ -158,20 +151,20 @@ module acaInfrastructure 'modules/aca-infrastructure.bicep' = {
   }
 }
 
-output AUTHENTICATION_MODEL string = 'ManagedIdentity'
+output AUTHENTICATION_MODEL string = 'OnBehalfOf'
 output AZURE_TENANT_ID string = tenantId
 output AZURE_SUBSCRIPTION_ID string = subscription().subscriptionId
 output AZURE_RESOURCE_GROUP string = resourceGroup().name
 output AZURE_LOCATION string = location
-output ENTRA_APP_CLIENT_ID string = entraServerClientId
+output ENTRA_APP_SERVER_CLIENT_ID string = entraServerClientId
 output CONTAINER_APP_URL string = acaInfrastructure.outputs.containerAppUrl
 output CONTAINER_APP_NAME string = acaInfrastructure.outputs.containerAppName
 output CONTAINER_APP_PRINCIPAL_ID string = acaInfrastructure.outputs.managedIdentityPrincipalId
-output CONTAINER_APP_MANAGED_IDENTITY_CLIENT_ID string = acaInfrastructure.outputs.managedIdentityClientId
 output AZURE_CONTAINER_APP_ENVIRONMENT_ID string = acaInfrastructure.outputs.containerAppEnvironmentId
 output APPLICATION_INSIGHTS_NAME string = monitoring.outputs.applicationInsightsName
 output LOG_ANALYTICS_WORKSPACE_RESOURCE_ID string = monitoring.outputs.logAnalyticsWorkspaceResourceId
-output POST_DEPLOYMENT_ACTION_REQUIRED bool = usesSystemAssignedIdentity
-output POST_DEPLOYMENT_ACTION string = usesSystemAssignedIdentity
-  ? 'Central IT must grant this Container App principal the Azure RBAC roles required by every enabled MCP namespace before downstream tool calls can succeed.'
-  : 'Confirm central IT granted the supplied user-assigned identity the Azure RBAC roles required by every enabled MCP namespace.'
+output FEDERATED_CREDENTIAL_ISSUER string = federatedCredentialIssuer
+output FEDERATED_CREDENTIAL_SUBJECT string = acaInfrastructure.outputs.managedIdentityPrincipalId
+output FEDERATED_CREDENTIAL_AUDIENCE string = tokenExchangeAudience
+output POST_DEPLOYMENT_ACTION_REQUIRED bool = true
+output POST_DEPLOYMENT_ACTION string = 'Central IT must add a federated identity credential to the Entra server application using FEDERATED_CREDENTIAL_ISSUER, FEDERATED_CREDENTIAL_SUBJECT, and FEDERATED_CREDENTIAL_AUDIENCE before OBO token exchange can succeed.'

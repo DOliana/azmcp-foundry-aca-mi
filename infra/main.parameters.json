@@ -11,17 +11,8 @@
     "containerAppName": {
       "value": "${CONTAINER_APP_NAME=azure-mcp-server}"
     },
-    "managedIdentityType": {
-      "value": "${MANAGED_IDENTITY_TYPE=SystemAssigned}"
-    },
-    "userAssignedManagedIdentityResourceId": {
-      "value": "${USER_ASSIGNED_MANAGED_IDENTITY_RESOURCE_ID=}"
-    },
-    "userAssignedManagedIdentityClientId": {
-      "value": "${USER_ASSIGNED_MANAGED_IDENTITY_CLIENT_ID=}"
-    },
-    "userAssignedManagedIdentityPrincipalId": {
-      "value": "${USER_ASSIGNED_MANAGED_IDENTITY_PRINCIPAL_ID=}"
+    "containerAppsEnvironmentName": {
+      "value": "${CONTAINER_APPS_ENVIRONMENT_NAME=azure-mcp-server-env}"
     },
     "existingContainerAppsEnvironmentResourceId": {
       "value": "${CONTAINER_APPS_ENVIRONMENT_RESOURCE_ID=}"
@@ -29,11 +20,59 @@
     "infrastructureSubnetResourceId": {
       "value": "${CONTAINER_APPS_INFRASTRUCTURE_SUBNET_RESOURCE_ID=}"
     },
+    "internalContainerAppsEnvironment": {
+      "value": "${INTERNAL_CONTAINER_APPS_ENVIRONMENT=false}"
+    },
+    "zoneRedundant": {
+      "value": "${ZONE_REDUNDANT=false}"
+    },
+    "externalIngress": {
+      "value": "${EXTERNAL_INGRESS=true}"
+    },
+    "tokenExchangeAudienceOverride": {
+      "value": "${TOKEN_EXCHANGE_AUDIENCE_OVERRIDE=}"
+    },
+    "allNamespaces": {
+      "value": "${ALL_NAMESPACES=false}"
+    },
+    "readOnly": {
+      "value": "${READ_ONLY=true}"
+    },
+    "containerImage": {
+      "value": "${CONTAINER_IMAGE=mcr.microsoft.com/azure-sdk/azure-mcp:latest}"
+    },
+    "cpuCores": {
+      "value": "${CPU_CORES=0.25}"
+    },
+    "memorySize": {
+      "value": "${MEMORY_SIZE=0.5Gi}"
+    },
+    "minReplicas": {
+      "value": "${MIN_REPLICAS=1}"
+    },
+    "maxReplicas": {
+      "value": "${MAX_REPLICAS=3}"
+    },
     "existingLogAnalyticsWorkspaceResourceId": {
       "value": "${LOG_ANALYTICS_WORKSPACE_RESOURCE_ID=}"
     },
     "appInsightsConnectionString": {
       "value": "${APPLICATION_INSIGHTS_CONNECTION_STRING=}"
+    },
+    "applicationInsightsName": {
+      "value": "${APPLICATION_INSIGHTS_NAME=azure-mcp-server-insights}"
+    },
+    "logAnalyticsWorkspaceName": {
+      "value": "${LOG_ANALYTICS_WORKSPACE_NAME=azure-mcp-server-logs}"
+    },
+    "logAnalyticsRetentionInDays": {
+      "value": "${LOG_ANALYTICS_RETENTION_IN_DAYS=30}"
+    },
+    "azureMcpCollectTelemetry": {
+      "value": "${AZURE_MCP_COLLECT_TELEMETRY=false}"
+    },
+    "azureLogLevel": {
+      "value": "${AZURE_LOG_LEVEL=Information}"
     }
   }
 }
