@@ -1,0 +1,39 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "location": {
+      "value": "${AZURE_LOCATION}"
+    },
+    "entraServerClientId": {
+      "value": "${ENTRA_SERVER_CLIENT_ID}"
+    },
+    "containerAppName": {
+      "value": "${CONTAINER_APP_NAME=azure-mcp-server-obo}"
+    },
+    "managedIdentityType": {
+      "value": "${MANAGED_IDENTITY_TYPE=UserAssigned}"
+    },
+    "userAssignedManagedIdentityResourceId": {
+      "value": "${USER_ASSIGNED_MANAGED_IDENTITY_RESOURCE_ID=}"
+    },
+    "userAssignedManagedIdentityClientId": {
+      "value": "${USER_ASSIGNED_MANAGED_IDENTITY_CLIENT_ID=}"
+    },
+    "userAssignedManagedIdentityPrincipalId": {
+      "value": "${USER_ASSIGNED_MANAGED_IDENTITY_PRINCIPAL_ID=}"
+    },
+    "existingContainerAppsEnvironmentResourceId": {
+      "value": "${CONTAINER_APPS_ENVIRONMENT_RESOURCE_ID=}"
+    },
+    "infrastructureSubnetResourceId": {
+      "value": "${CONTAINER_APPS_INFRASTRUCTURE_SUBNET_RESOURCE_ID=}"
+    },
+    "existingLogAnalyticsWorkspaceResourceId": {
+      "value": "${LOG_ANALYTICS_WORKSPACE_RESOURCE_ID=}"
+    },
+    "appInsightsConnectionString": {
+      "value": "${APPLICATION_INSIGHTS_CONNECTION_STRING=}"
+    }
+  }
+}
